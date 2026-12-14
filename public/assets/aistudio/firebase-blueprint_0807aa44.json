@@ -1,0 +1,105 @@
+{
+  "entities": {
+    "AdminVault": {
+      "title": "AdminVault",
+      "description": "Per-admin cryptographic PIN vault and lockout tracking stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "adminEmail": { "type": "string", "description": "Verified Google Admin email address." },
+        "pinHash": { "type": "string", "description": "PBKDF2-HMAC-SHA256 hex digest of the Admin Security Password." },
+        "pinSalt": { "type": "string", "description": "Random cryptographic salt hex string." },
+        "failedAttempts": { "type": "integer", "description": "Consecutive failed password attempts count." },
+        "lockoutUntilMillis": { "type": "integer", "description": "Epoch millis until vault unlock is locked." },
+        "shieldActiveCount": { "type": "integer", "description": "Total Cyber Shield scan sessions initiated." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "adminEmail", "pinHash", "pinSalt", "failedAttempts", "lockoutUntilMillis", "shieldActiveCount", "createdAt", "updatedAt"]
+    },
+    "SecurityLog": {
+      "title": "SecurityLog",
+      "description": "Immutable cybersecurity audit log entry for shield events, logins, and access denials.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "eventType": {
+          "type": "string",
+          "enum": ["SHIELD_STARTED", "SHIELD_STOPPED", "ADMIN_LOGIN", "ADMIN_LOCKED", "FAILED_PIN", "DEVICE_FLAGGED", "DEVICE_TRUSTED", "ACCESS_DENIED_TAP"]
+        },
+        "title": { "type": "string", "description": "Short summary of the security event." },
+        "details": { "type": "string", "description": "Detailed event description." },
+        "deviceName": { "type": "string", "description": "Optional detected device name." },
+        "severity": { "type": "string", "enum": ["INFO", "WARNING", "CRITICAL"] },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." }
+      },
+      "required": ["userId", "eventType", "title", "details", "severity", "createdAt"]
+    },
+    "MonitoredDevice": {
+      "title": "MonitoredDevice",
+      "description": "Nearby mobile or wireless device classified by the Admin.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "deviceKey": { "type": "string", "description": "Normalized device address or identifier." },
+        "deviceName": { "type": "string", "description": "Detected mobile device name." },
+        "transport": { "type": "string", "enum": ["BLE", "BLUETOOTH", "WIFI", "MDNS"] },
+        "rssi": { "type": "integer", "description": "Signal strength in dBm (or 0 when LAN/P2P)." },
+        "trustStatus": { "type": "string", "enum": ["TRUSTED", "FLAGGED", "UNKNOWN"] },
+        "notes": { "type": "string", "description": "Admin inspection notes." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "deviceKey", "deviceName", "transport", "rssi", "trustStatus", "notes", "createdAt", "updatedAt"]
+    },
+    "AdminAccessRequest": {
+      "title": "AdminAccessRequest",
+      "description": "Admin registration request requiring Super Admin approval within 2 hours before permanent email blocking.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Requester Firebase Auth UID." },
+        "email": { "type": "string", "description": "Normalized lowercase verified Google email." },
+        "displayName": { "type": "string", "description": "Google account display name." },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "BLOCKED"] },
+        "reviewedBy": { "type": "string", "description": "Super Admin email or system timeout marker." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp when request was submitted." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on last status transition." }
+      },
+      "required": ["userId", "email", "displayName", "status", "createdAt", "updatedAt"]
+    },
+    "BlockedEmail": {
+      "title": "BlockedEmail",
+      "description": "Permanent email blocklist for expired or rejected Admin registration attempts.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "description": "Normalized lowercase permanently blocked email." },
+        "reason": { "type": "string", "description": "Block reason." },
+        "blockedBy": { "type": "string", "description": "Super Admin or 2-hour expiration policy." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp when email was blocked." }
+      },
+      "required": ["email", "reason", "blockedBy", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/admin_security/{vaultId}": {
+      "schema": { "$ref": "#/entities/AdminVault" },
+      "description": "Stores the approved Admin's cryptographic second-factor Security Password vault."
+    },
+    "/users/{userId}/security_logs/{logId}": {
+      "schema": { "$ref": "#/entities/SecurityLog" },
+      "description": "Stores real-time security audit events for the approved Admin."
+    },
+    "/users/{userId}/monitored_devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/MonitoredDevice" },
+      "description": "Stores devices classified as Trusted or Flagged by the approved Admin."
+    },
+    "/admin_access_requests/{userId}": {
+      "schema": { "$ref": "#/entities/AdminAccessRequest" },
+      "description": "Tracks Admin registration requests awaiting Super Admin approval within 2 hours."
+    },
+    "/blocked_emails/{emailId}": {
+      "schema": { "$ref": "#/entities/BlockedEmail" },
+      "description": "Permanent email blocklist enforced server-side against future Admin access attempts."
+    }
+  }
+}

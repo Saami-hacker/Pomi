@@ -1,0 +1,6 @@
+{
+  "name": "POMI",
+  "description": "Cybersecurity mobile scanner with real-time nearby device detection and strong admin login protection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

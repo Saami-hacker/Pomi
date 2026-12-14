@@ -1,0 +1,275 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email is string &&
+             request.auth.token.email.size() >= 3;
+    }
+
+    function userEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    // Exclusive Designated Super Admin
+    function isSuperAdmin() {
+      return hasVerifiedEmail() &&
+             userEmailLower() == 'saamikinghacker@gmail.com';
+    }
+
+    function isEmailBlocked(emailLower) {
+      return exists(/databases/$(database)/documents/blocked_emails/$(emailLower));
+    }
+
+    function isApprovedAdmin(userId) {
+      return isSuperAdmin() || (
+        isOwner(userId) &&
+        hasVerifiedEmail() &&
+        !isEmailBlocked(userEmailLower()) &&
+        exists(/databases/$(database)/documents/admin_access_requests/$(userId)) &&
+        get(/databases/$(database)/documents/admin_access_requests/$(userId)).data.status == 'APPROVED' &&
+        get(/databases/$(database)/documents/admin_access_requests/$(userId)).data.email == userEmailLower()
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 200 && id.matches('^[a-z0-9._%+\\-@]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Validation Helpers
+    function isValidAdminVault(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.adminEmail is string && data.adminEmail.size() >= 3 && data.adminEmail.size() <= 200 &&
+             data.pinHash is string && data.pinHash.size() >= 32 && data.pinHash.size() <= 128 &&
+             data.pinSalt is string && data.pinSalt.size() >= 16 && data.pinSalt.size() <= 64 &&
+             data.failedAttempts is int && data.failedAttempts >= 0 && data.failedAttempts <= 100 &&
+             data.lockoutUntilMillis is int && data.lockoutUntilMillis >= 0 &&
+             data.shieldActiveCount is int && data.shieldActiveCount >= 0 && data.shieldActiveCount <= 1000000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSecurityLog(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.eventType in [
+               'SHIELD_STARTED', 'SHIELD_STOPPED', 'ADMIN_LOGIN',
+               'ADMIN_LOCKED', 'FAILED_PIN', 'DEVICE_FLAGGED',
+               'DEVICE_TRUSTED', 'ACCESS_DENIED_TAP'
+             ] &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.details is string && data.details.size() <= 500 &&
+             (!('deviceName' in data) || (data.deviceName is string && data.deviceName.size() <= 120)) &&
+             data.severity in ['INFO', 'WARNING', 'CRITICAL'] &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidMonitoredDevice(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.deviceKey is string && data.deviceKey.size() >= 1 && data.deviceKey.size() <= 120 &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 120 &&
+             data.transport in ['BLE', 'BLUETOOTH', 'WIFI', 'MDNS'] &&
+             data.rssi is int && data.rssi >= -130 && data.rssi <= 20 &&
+             data.trustStatus in ['TRUSTED', 'FLAGGED', 'UNKNOWN'] &&
+             data.notes is string && data.notes.size() <= 300 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // 0A. Admin Registration Requests (Super Admin Approval + 2-Hour Expiry)
+    match /admin_access_requests/{userId} {
+      allow get: if isSuperAdmin() || isOwner(userId);
+      allow list: if isSuperAdmin();
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       !isSuperAdmin() &&
+                       hasVerifiedEmail() &&
+                       !isEmailBlocked(userEmailLower()) &&
+                       !exists(/databases/$(database)/documents/admin_access_requests/$(userId)) &&
+                       incoming().keys().hasAll([
+                         'userId', 'email', 'displayName', 'status', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'email', 'displayName', 'status', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().userId == userId &&
+                       incoming().email == userEmailLower() &&
+                       incoming().displayName is string && incoming().displayName.size() <= 120 &&
+                       incoming().status == 'PENDING' &&
+                       incoming().createdAt == request.time &&
+                       incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().email == existing().email &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt == request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']) &&
+                       incoming().reviewedBy is string && incoming().reviewedBy.size() >= 1 && incoming().reviewedBy.size() <= 200 &&
+                       (
+                         // Super Admin approves within the 2-hour window (not blocked)
+                         (
+                           isSuperAdmin() &&
+                           existing().status == 'PENDING' &&
+                           incoming().status == 'APPROVED' &&
+                           request.time <= existing().createdAt + duration.value(2, 'h') &&
+                           !isEmailBlocked(existing().email)
+                         ) ||
+                         // Super Admin permanently blocks any request
+                         (
+                           isSuperAdmin() &&
+                           incoming().status == 'BLOCKED'
+                         ) ||
+                         // Automatic 2-hour expiration transitions PENDING -> BLOCKED
+                         (
+                           (isOwner(userId) || isSuperAdmin()) &&
+                           existing().status == 'PENDING' &&
+                           incoming().status == 'BLOCKED' &&
+                           request.time > existing().createdAt + duration.value(2, 'h')
+                         )
+                       );
+
+      allow delete: if false;
+    }
+
+    // 0B. Permanently Blocked Emails (Immutable once written)
+    match /blocked_emails/{emailId} {
+      allow get: if isSuperAdmin() || (hasVerifiedEmail() && userEmailLower() == emailId);
+      allow list: if isSuperAdmin();
+
+      allow create: if isValidEmailId(emailId) &&
+                       emailId != 'saamikinghacker@gmail.com' &&
+                       incoming().keys().hasAll(['email', 'reason', 'blockedBy', 'createdAt']) &&
+                       incoming().keys().hasOnly(['email', 'reason', 'blockedBy', 'createdAt']) &&
+                       incoming().email == emailId &&
+                       incoming().reason is string && incoming().reason.size() >= 1 && incoming().reason.size() <= 200 &&
+                       incoming().blockedBy is string && incoming().blockedBy.size() >= 1 && incoming().blockedBy.size() <= 200 &&
+                       incoming().createdAt == request.time &&
+                       (
+                         isSuperAdmin() ||
+                         (
+                           hasVerifiedEmail() &&
+                           userEmailLower() == emailId &&
+                           exists(/databases/$(database)/documents/admin_access_requests/$(request.auth.uid)) &&
+                           get(/databases/$(database)/documents/admin_access_requests/$(request.auth.uid)).data.email == emailId &&
+                           get(/databases/$(database)/documents/admin_access_requests/$(request.auth.uid)).data.status in ['PENDING', 'BLOCKED'] &&
+                           request.time > get(/databases/$(database)/documents/admin_access_requests/$(request.auth.uid)).data.createdAt + duration.value(2, 'h')
+                         )
+                       );
+
+      allow update, delete: if false;
+    }
+
+    // 1. Admin Security Vault (Single document: vaultId == 'vault', Approved Admin or Super Admin ONLY)
+    match /users/{userId}/admin_security/{vaultId} {
+      allow get: if isApprovedAdmin(userId) && isValidId(vaultId) && vaultId == 'vault';
+      allow list: if isApprovedAdmin(userId);
+
+      allow create: if isApprovedAdmin(userId) &&
+                       isValidId(vaultId) &&
+                       vaultId == 'vault' &&
+                       incoming().keys().hasAll([
+                         'userId', 'adminEmail', 'pinHash', 'pinSalt',
+                         'failedAttempts', 'lockoutUntilMillis', 'shieldActiveCount',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'adminEmail', 'pinHash', 'pinSalt',
+                         'failedAttempts', 'lockoutUntilMillis', 'shieldActiveCount',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidAdminVault(incoming(), userId);
+
+      allow update: if isApprovedAdmin(userId) &&
+                       isValidId(vaultId) &&
+                       vaultId == 'vault' &&
+                       isValidAdminVault(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         incoming().diff(existing()).affectedKeys().hasOnly(['pinHash', 'pinSalt', 'failedAttempts', 'lockoutUntilMillis', 'updatedAt']) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['failedAttempts', 'lockoutUntilMillis', 'updatedAt']) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['shieldActiveCount', 'updatedAt'])
+                       );
+
+      allow delete: if false;
+    }
+
+    // 2. Cybersecurity Audit Logs (Approved Admin or Super Admin ONLY)
+    match /users/{userId}/security_logs/{logId} {
+      allow get: if isApprovedAdmin(userId) && isValidId(logId);
+      allow list: if isApprovedAdmin(userId);
+
+      allow create: if isApprovedAdmin(userId) &&
+                       isValidId(logId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'eventType', 'title', 'details', 'severity', 'createdAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'eventType', 'title', 'details', 'deviceName', 'severity', 'createdAt'
+                       ]) &&
+                       isValidSecurityLog(incoming(), userId);
+
+      allow update: if false;
+      allow delete: if isApprovedAdmin(userId) && isValidId(logId);
+    }
+
+    // 3. Monitored & Classified Devices (Approved Admin or Super Admin ONLY)
+    match /users/{userId}/monitored_devices/{deviceId} {
+      allow get: if isApprovedAdmin(userId) && isValidId(deviceId);
+      allow list: if isApprovedAdmin(userId);
+
+      allow create: if isApprovedAdmin(userId) &&
+                       isValidId(deviceId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'deviceKey', 'deviceName', 'transport',
+                         'rssi', 'trustStatus', 'notes', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'deviceKey', 'deviceName', 'transport',
+                         'rssi', 'trustStatus', 'notes', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidMonitoredDevice(incoming(), userId);
+
+      allow update: if isApprovedAdmin(userId) &&
+                       isValidId(deviceId) &&
+                       isValidMonitoredDevice(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().deviceKey == existing().deviceKey &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'deviceName', 'transport', 'rssi', 'trustStatus', 'notes', 'updatedAt'
+                       ]);
+
+      allow delete: if isApprovedAdmin(userId) && isValidId(deviceId);
+    }
+  }
+}
